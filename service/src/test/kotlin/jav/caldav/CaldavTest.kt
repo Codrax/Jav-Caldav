@@ -188,6 +188,35 @@ class CaldavTest {
         assertEquals(1, dav.objects.size)
     }
 
+    @Test fun contactDetailsAndRelations() {
+        File(dir, "caldav-accounts.conf").writeText("default = cloud\ntimezone = UTC\nme = Alex Doe\n[cloud]\nurl = ${dav.base}/\nuser = me\npassword = pw\n")
+        File(dir, "caldav-accounts.conf").setLastModified(System.currentTimeMillis() + 5000)
+        fun card(uid: String, vararg lines: String) { dav.objects["/dav/card/people/$uid.vcf"] =
+            (listOf("BEGIN:VCARD", "VERSION:3.0", "UID:$uid") + lines + "END:VCARD").joinToString("\r\n", postfix = "\r\n") }
+        card("me", "FN:Alex Doe", "item1.X-ABRELATEDNAMES:Maria Pop", "item1.X-ABLabel:_$!<Mother>!\$_",
+            "item2.X-ABRELATEDNAMES:Ioana Doe", "item2.X-ABLabel:_$!<Spouse>!\$_", "RELATED;TYPE=co-worker:urn:uuid:dan")
+        card("maria", "FN:Maria Pop", "NICKNAME:Mami", "TEL;TYPE=CELL:+40 711 111 111", "item1.TEL:+40 211 111 111", "item1.X-ABLabel:Gym",
+            "EMAIL;TYPE=INTERNET,WORK:maria@work.example", "ADR;TYPE=HOME:;;Str. Lalelelor 5;Cluj-Napoca;;400000;Romania",
+            "TITLE:Teacher", "BDAY:19650310", "item3.X-ABDATE:19880601", "item3.X-ABLabel:_$!<Anniversary>!\$_")
+        card("ioana", "FN:Ioana Doe")
+        card("dan", "FN:Dan Ross")
+        val maria = call(contacts, "viewcontacts", "search" to "my mom").arr("contacts").single().jsonObject
+        assertEquals("Maria Pop", maria.s("name"))
+        assertEquals(listOf("+40 711 111 111 (mobile)", "+40 211 111 111 (gym)"), maria.arr("phones").map { it.jsonPrimitive.content })
+        assertEquals(listOf("maria@work.example (work)"), maria.arr("emails").map { it.jsonPrimitive.content })
+        assertEquals(listOf("home: Str. Lalelelor 5, Cluj-Napoca, 400000, Romania"), maria.arr("addresses").map { it.jsonPrimitive.content })
+        assertEquals("Teacher", maria.s("job_title")); assertEquals("Mami", maria.s("nickname")); assertEquals("1965-03-10", maria.s("birthday"))
+        assertEquals(listOf("anniversary: 1988-06-01"), maria.arr("dates").map { it.jsonPrimitive.content })
+        assertEquals("Ioana Doe", call(contacts, "viewcontacts", "search" to "my wife").arr("contacts").single().jsonObject.s("name"))
+        assertEquals("Dan Ross", call(contacts, "viewcontacts", "search" to "my colleague").arr("contacts").single().jsonObject.s("name"))
+        val me = call(contacts, "viewcontacts", "search" to "Alex Doe").arr("contacts").single().jsonObject
+        assertEquals(listOf("mother: Maria Pop", "spouse: Ioana Doe", "colleague: Dan Ross"), me.arr("relations").map { it.jsonPrimitive.content })
+        // Search reads the rest of the card, and edits keep Apple's groups.
+        assertEquals("Maria Pop", call(contacts, "viewcontacts", "search" to "cluj napoca").arr("contacts").single().jsonObject.s("name"))
+        call(contacts, "editcontact", "contact" to "my mom", "notes" to "likes tulips")
+        assertTrue("item1.X-ABLABEL:Gym" in dav.objects["/dav/card/people/maria.vcf"]!!)
+    }
+
     @Test fun wrongPasswordSaysSo() {
         File(dir, "caldav-accounts.conf").writeText("[cloud]\nurl = ${dav.base}/\nuser = me\npassword = nope\n")
         File(dir, "caldav-accounts.conf").setLastModified(System.currentTimeMillis() + 5000)

@@ -14,9 +14,10 @@ import java.time.temporal.TemporalAdjusters
  * iCalendar (RFC 5545) and vCard (RFC 6350 / 2426) as a tree of components with properties. Edits change properties in
  * place and keep everything else (so another app's fields survive Jav's changes).
  */
-class Prop(var name: String, val params: MutableMap<String, String> = linkedMapOf(), var value: String) {
+class Prop(var name: String, val params: MutableMap<String, String> = linkedMapOf(), var value: String, var group: String? = null) {
     fun param(k: String) = params[k.uppercase()]
     override fun toString() = buildString {
+        group?.let { append(it).append('.') }
         append(name)
         params.forEach { (k, v) -> append(';').append(k).append('=').append(if (Regex("[:;,]").containsMatchIn(v)) "\"$v\"" else v) }
         append(':').append(value)
@@ -90,8 +91,8 @@ object Ical {
         val parts = Regex(""";(?=(?:[^"]*"[^"]*")*[^"]*$)""").split(head)
         val params = linkedMapOf<String, String>()
         parts.drop(1).forEach { p -> val j = p.indexOf('='); if (j > 0) params[p.substring(0, j).uppercase()] = p.substring(j + 1).trim('"') }
-        // vCard groups ("item1.TEL") keep the name after the dot.
-        return Prop(parts[0].substringAfterLast('.').uppercase(), params, value)
+        // vCard groups ("item1.TEL" + "item1.X-ABLabel": Apple's labels) are kept, and written back the same.
+        return Prop(parts[0].substringAfterLast('.').uppercase(), params, value, parts[0].substringBeforeLast('.', "").ifEmpty { null })
     }
 
     // --- dates ---

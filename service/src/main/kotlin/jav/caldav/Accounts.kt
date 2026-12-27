@@ -24,6 +24,8 @@ class Accounts(val file: File) {
     /** The owner's time zone (`timezone =` on top; else this machine's): dates said to Jav are read in it. */
     @Volatile var zone: java.time.ZoneId = java.time.ZoneId.systemDefault(); private set
     @Volatile var problems: List<String> = emptyList(); private set
+    /** The owner's own contact card (`me =` on top): its relations make "call my mom" work. */
+    @Volatile var me = ""; private set
     private var stamp = -1L
     /** Collections per account, found once (and again with [refresh]). */
     private val found = java.util.concurrent.ConcurrentHashMap<String, List<Collection>>()
@@ -55,6 +57,7 @@ class Accounts(val file: File) {
             Account(id, url, user, pw, m["contacts_url"].orEmpty(), m["default_calendar"].orEmpty(), m["default_tasks"].orEmpty(), m["default_contacts"].orEmpty())
         }
         defaultId = top["default"]?.lowercase().orEmpty()
+        me = top["me"].orEmpty()
         zone = top["timezone"]?.let { z -> runCatching { java.time.ZoneId.of(z) }.getOrElse { bad += "timezone \"$z\" unknown (use e.g. Europe/Bucharest)"; null } }
             ?: java.time.ZoneId.systemDefault()
         problems = bad
@@ -86,6 +89,8 @@ class Accounts(val file: File) {
 #
 # default = nextcloud      the account new events, tasks and contacts go to when you don't name one
 # timezone = Europe/Bucharest   (optional: yours, when this machine's is different)
+# me = Your Name           (optional: your own contact card; its relations (mother, wife, manager…) let Jav find
+#                          "my mom", "my boss")
 #
 # [nextcloud]
 # url = https://cloud.example.com/remote.php/dav

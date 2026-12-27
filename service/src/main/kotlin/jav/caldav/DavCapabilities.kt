@@ -23,7 +23,8 @@ abstract class DavCapability(id: String, title: String, description: String, pro
 
     override fun unavailableReason(): String? = if (accounts.all.isEmpty()) "no accounts in ${accounts.file.name}" else null
 
-    protected fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() || it == ' ' }.replace(Regex(" +"), " ").trim()
+    /** Names compared the forgiving way (owner: case, spaces, symbols, accents, "&" / "and" don't matter): jav.dcm.SearchText. */
+    protected fun norm(s: String) = jav.dcm.SearchText.key(s)
     protected fun given(a: JsonObject, k: String) = a.strOrNull(k)?.trim()?.takeIf { it.isNotEmpty() && it.lowercase() !in setOf("none", "all", "any") }
     /** A value to set: null = not given (unchanged), "" = clear ("none"). */
     protected fun change(a: JsonObject, k: String): String? = a.strOrNull(k)?.trim()?.takeIf { it.isNotEmpty() }?.let { if (it.lowercase() == "none") "" else it }
@@ -150,8 +151,7 @@ class CalendarCapability(accounts: Accounts) : DavCapability("calendar", "Calend
     }
 
     private fun matches(e: Ev, q: String): Boolean {
-        val hay = norm(e.title + " " + e.comp.text("LOCATION").orEmpty() + " " + e.comp.text("DESCRIPTION").orEmpty())
-        return norm(q).split(' ').filter { it.isNotEmpty() }.all { it in hay }
+        return jav.dcm.SearchText.matches(e.title + " " + e.comp.text("LOCATION").orEmpty() + " " + e.comp.text("DESCRIPTION").orEmpty(), q)
     }
 
     /** The event by title: the next one from now, else the latest past one (a year each way). */
@@ -298,7 +298,7 @@ class TasksCapability(accounts: Accounts) : DavCapability("tasks", "Tasks (CalDA
     private fun resolve(a: JsonObject, which: String, open: Boolean? = null): Task {
         val all = tasks(lists(a)).filter { open == null || it.done != open }
         val exact = all.filter { norm(it.title) == norm(which) }
-        val pool = exact.ifEmpty { all.filter { t -> norm(which).split(' ').all { it in norm(t.title) } } }
+        val pool = exact.ifEmpty { all.filter { t -> jav.dcm.SearchText.matches(t.title, which) } }
         return when {
             pool.isEmpty() -> throw ActionException("no task matches \"$which\"")
             pool.size > 1 && exact.size != 1 && pool.map { norm(it.title) }.distinct().size > 1 ->
@@ -367,7 +367,7 @@ class TasksCapability(accounts: Accounts) : DavCapability("tasks", "Tasks (CalDA
         "viewtasks" to act { a ->
             val q = given(a, "search")
             val wantDone = a.strOrNull("done")?.trim()?.lowercase() == "true"
-            val ts = io { tasks(lists(a)) }.filter { it.done == wantDone && (q == null || norm(q).split(' ').all { w -> w in norm(it.title + " " + it.comp.text("DESCRIPTION").orEmpty()) }) }
+            val ts = io { tasks(lists(a)) }.filter { it.done == wantDone && (q == null || jav.dcm.SearchText.matches(it.title + " " + it.comp.text("DESCRIPTION").orEmpty(), q)) }
                 .sortedWith(compareBy({ due(it.comp)?.first ?: LocalDateTime.MAX }, { it.title }))
             result("tasks" to ts.take(a.intOr("limit", 40).coerceIn(1, 100)).map { it.map() }, "total" to ts.size)
         },
@@ -412,6 +412,9 @@ class TasksCapability(accounts: Accounts) : DavCapability("tasks", "Tasks (CalDA
 }
 
 /** The "contacts" capability (CardDAV), as on the phone: viewlists, viewcontacts, createcontact, editcontact, deletecontact. */
+/** The card properties a contacts search reads, besides the name. */
+private val TEXT_PROPS = setOf("ORG", "EMAIL", "NICKNAME", "TITLE", "ADR", "NOTE", "RELATED", "X-ABRELATEDNAMES", "URL", "IMPP", "CATEGORIES")
+
 class ContactsCapability(accounts: Accounts) : DavCapability("contacts", "Contacts (CardDAV)", "The owner's address books on their CardDAV server", accounts, Collection.Kind.ADDRESSBOOK, null) {
     override fun listWord() = "contact list"
     override fun defaultName(acc: Account) = acc.defaultContacts
@@ -422,24 +425,59 @@ class ContactsCapability(accounts: Accounts) : DavCapability("contacts", "Contac
         val phones get() = card.all("TEL").map { Ical.unescape(it.value).removePrefix("tel:") }.filter { it.isNotBlank() }
         val emails get() = card.all("EMAIL").map { Ical.unescape(it.value).removePrefix("mailto:") }.filter { it.isNotBlank() }
         val org get() = card.prop("ORG")?.value?.split(';')?.firstOrNull()?.let(Ical::unescape)?.takeIf { it.isNotBlank() }
+        val nickname get() = card.prop("NICKNAME")?.value?.split(Regex("(?<!\\\\),"))?.firstOrNull()?.let(Ical::unescape)?.trim()?.takeIf { it.isNotBlank() }
+
+        /** A property's label: Apple's X-ABLabel in the same group ("_$!<Mother>!\$_", "Gym"), else its TYPE ("cell" → "mobile"). */
+        fun label(p: Prop): String? {
+            p.group?.let { g -> card.props.firstOrNull { it.group.equals(g, true) && it.name == "X-ABLABEL" }?.value }
+                ?.let { return Ical.unescape(it).removePrefix("_$!<").removeSuffix(">!\$_").trim().lowercase().takeIf { it.isNotEmpty() } }
+            val types = p.params.filterKeys { it == "TYPE" }.values.flatMap { it.split(',') }.map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() && it !in setOf("pref", "voice", "internet", "x400", "text", "uri") }
+            return types.firstOrNull()?.let { when (it) { "cell" -> "mobile"; "x-mobile" -> "mobile"; else -> it.removePrefix("x-") } }
+        }
+
+        /** The relations on this card ("mother" to "Maria Pop"): vCard 4 RELATED and Apple's X-ABRELATEDNAMES. */
+        val relations: List<Pair<String, String>> get() = card.props.filter { it.name == "RELATED" || it.name == "X-ABRELATEDNAMES" }.mapNotNull { p ->
+            val v = Ical.unescape(p.value).trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            (label(p)?.let { jav.dcm.Relations.label(it) } ?: "related") to v
+        }
+
+        /** Every word on the card, for search (addresses, titles, nicknames and relations too). */
+        val text get() = card.props.filter { it.name in TEXT_PROPS }.joinToString(" ") { Ical.unescape(it.value).replace(';', ' ') }
     }
 
     private fun cards(cs: List<Collection>) = cs.flatMap { c -> dav(c).cards(c).mapNotNull { o ->
-        runCatching { Card(o, c, Ical.parse(o.data)) }.getOrNull()?.takeIf { it.card.name == "VCARD" && it.name.isNotBlank() } } }
+        runCatching { Card(o, c, Ical.parse(o.data)) }.getOrNull()?.takeIf { it.card.name == "VCARD" && it.name.isNotBlank() } }
+    }.also { all -> cardNames = cardNames + all.mapNotNull { c -> c.card.text("UID")?.let { it to c.name } } }
 
     private fun lists(a: JsonObject) = collections(a).let { cs -> given(a, "list")?.let { listOf(named(cs, it)) } ?: cs }
     private fun digits(s: String) = s.filter { it.isDigit() }
 
     private fun hit(c: Card, q: String): Boolean {
-        val n = norm(q); val d = digits(q)
-        return n.split(' ').all { w -> w in norm(c.name + " " + c.org.orEmpty() + " " + c.emails.joinToString(" ")) } ||
+        val d = digits(q)
+        return jav.dcm.SearchText.matches(c.name + " " + c.text, q) ||
             (d.length >= 4 && c.phones.any { digits(it).endsWith(d.takeLast(9)) })
+    }
+
+    /**
+     * The people [phrase] means when it's a relation ("my mom", "my wife", "boss"; null when it isn't one): the relations on
+     * the owner's own card (`me =` in caldav-accounts.conf) that fit, else cards whose nickname or name is that word ("Mom").
+     */
+    private fun byRelation(all: List<Card>, everyone: List<Card>, phrase: String): List<Card>? {
+        if (jav.dcm.Relations.kinds(phrase) == null) return null
+        val me = accounts.me.takeIf { it.isNotBlank() }?.let { m -> everyone.firstOrNull { jav.dcm.SearchText.same(it.name, m) } }
+        val names = me?.relations.orEmpty().filter { (kind, _) -> jav.dcm.Relations.fits(phrase, kind) }.map { it.second }
+        // vCard 4 may point at the other card ("urn:uuid:…") instead of naming them.
+        val named = names.flatMap { n -> all.filter { c -> jav.dcm.SearchText.same(c.name, n) || n.removePrefix("urn:uuid:") == c.card.text("UID") } }
+        if (named.isNotEmpty()) return named.distinctBy { it.obj.url }
+        val word = jav.dcm.SearchText.words(phrase).filter { it != "my" }.joinToString(" ")
+        return all.filter { c -> jav.dcm.SearchText.same(c.name, word) || c.nickname?.let { jav.dcm.SearchText.same(it, word) || jav.dcm.Relations.fits(phrase, it) } == true }
     }
 
     private fun resolve(a: JsonObject, who: String): Card {
         val all = cards(lists(a))
         val exact = all.filter { norm(it.name) == norm(who) }
-        val pool = exact.ifEmpty { all.filter { hit(it, who) } }
+        val pool = exact.ifEmpty { byRelation(all, cards(collections(JsonObject(emptyMap()))), who).orEmpty() }.ifEmpty { all.filter { hit(it, who) } }
         return when {
             pool.isEmpty() -> throw ActionException("no contact matches \"$who\"")
             pool.size > 1 && exact.size != 1 -> throw ActionException("several contacts match \"$who\": ${pool.take(6).joinToString { it.name }}. Which one?")
@@ -447,14 +485,44 @@ class ContactsCapability(accounts: Accounts) : DavCapability("contacts", "Contac
         }
     }
 
+    /**
+     * Everything a card holds (owner: "info like email, multiple phones, birthdays, relations between each other and
+     * such"): phones and emails with their labels, company and job title, nickname, birthday and other dates, addresses,
+     * relations ("mother: Maria Pop"), websites, chat handles, notes. Empty fields are left out.
+     */
     private fun Card.map() = buildMap<String, Any?> {
+        fun labelled(p: Prop, v: String) = label(p)?.let { "$v ($it)" } ?: v
+        fun list(key: String, items: List<String>) = items.filter { it.isNotBlank() }.distinct().takeIf { it.isNotEmpty() }?.let { put(key, it) }
         put("name", name)
-        phones.takeIf { it.isNotEmpty() }?.let { put("phones", it) }
-        emails.takeIf { it.isNotEmpty() }?.let { put("emails", it) }
+        nickname?.let { put("nickname", it) }
+        list("phones", card.all("TEL").map { labelled(it, Ical.unescape(it.value).removePrefix("tel:")) })
+        list("emails", card.all("EMAIL").map { labelled(it, Ical.unescape(it.value).removePrefix("mailto:")) })
         org?.let { put("organization", it) }
-        card.prop("BDAY")?.value?.let { put("birthday", it.let { b -> if (b.length == 8 && b.all(Char::isDigit)) "${b.take(4)}-${b.substring(4, 6)}-${b.takeLast(2)}" else b }) }
+        card.text("TITLE")?.takeIf { it.isNotBlank() }?.let { put("job_title", it) }
+        card.prop("BDAY")?.value?.let { put("birthday", date(it)) }
+        list("dates", card.props.filter { it.name in setOf("ANNIVERSARY", "X-ANNIVERSARY", "X-ABDATE") }.map { p ->
+            "${label(p) ?: if (p.name == "X-ABDATE") "date" else "anniversary"}: ${date(p.value)}" })
+        list("addresses", card.all("ADR").map { p ->
+            val parts = p.value.split(Regex("(?<!\\\\);")).map { Ical.unescape(it).replace('\n', ' ').trim() }.filter { it.isNotEmpty() }
+            "${label(p) ?: "other"}: ${parts.joinToString(", ")}" })
+        list("relations", relations.map { (k, v) -> "$k: ${v.removePrefix("urn:uuid:").let { u -> cardNames[u] ?: v }}" })
+        list("websites", card.all("URL").map { Ical.unescape(it.value) })
+        list("chat", card.all("IMPP").map { Ical.unescape(it.value) })
         card.text("NOTE")?.takeIf { it.isNotBlank() }?.let { put("notes", it.take(300)) }
         put("list", list.name)
+    }
+
+    /** UID → name of the cards last read, for relations that point at a card. */
+    @Volatile private var cardNames: Map<String, String> = emptyMap()
+
+    /** "19900315", "1990-03-15", "--0315" (no year) → "1990-03-15" / "--03-15". */
+    private fun date(v: String): String {
+        val b = v.trim().substringBefore('T')
+        return when {
+            b.length == 8 && b.all(Char::isDigit) -> "${b.take(4)}-${b.substring(4, 6)}-${b.takeLast(2)}"
+            b.length == 6 && b.startsWith("--") -> "--${b.substring(2, 4)}-${b.takeLast(2)}"
+            else -> b
+        }
     }
 
     private fun split(s: String) = s.split(Regex("[,;]| and ")).map { it.trim() }.filter { it.isNotEmpty() }
@@ -500,9 +568,12 @@ class ContactsCapability(accounts: Accounts) : DavCapability("contacts", "Contac
         },
         "viewcontacts" to act { a ->
             val q = given(a, "search")
-            val found = io { cards(lists(a)) }.filter { q == null || hit(it, q) }.sortedBy { it.name.lowercase() }
+            // "my mom", "my boss": the people the owner's own card names (else ones nicknamed so), before plain words.
+            val found = io { cards(lists(a)).let { all ->
+                q?.let { byRelation(all, if (given(a, "list") == null && given(a, "account") == null) all else cards(collections(JsonObject(emptyMap()))), it) }
+                    ?.takeIf { it.isNotEmpty() } ?: all.filter { q == null || hit(it, q) } } }.sortedBy { it.name.lowercase() }
             // An exact name first (so "Ana" finds Ana before Anastasia).
-            val ordered = q?.let { w -> found.sortedByDescending { norm(it.name) == norm(w) || norm(it.name).split(' ').contains(norm(w)) } } ?: found
+            val ordered = q?.let { w -> found.sortedByDescending { jav.dcm.SearchText.same(it.name, w) || jav.dcm.SearchText.words(it.name).contains(jav.dcm.SearchText.key(w)) } } ?: found
             result("contacts" to ordered.take(a.intOr("limit", 30).coerceIn(1, 200)).map { it.map() }, "total" to found.size)
         },
         "createcontact" to act { a ->

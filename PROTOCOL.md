@@ -21,7 +21,7 @@ caldav-accounts.conf; default: every account to read, the default account to wri
 | `tasks.completetask` | `task, done?` ("false" = open again), `list?` | `completed` / `reopened`, `list` |
 | `tasks.deletetask` | `task, list?` | `deleted, list` — **ask** |
 | `contacts.viewlists` | – | `lists: [{name, account, contacts, new_contacts_go_here?}]` |
-| `contacts.viewcontacts` | `search?` (name, number, email, company), `list?, limit?` | `contacts: [{name, phones?, emails?, organization?, birthday?, notes?, list}]`, `total` |
+| `contacts.viewcontacts` | `search?` (name, number, email, company, any card text, or a relation: "my mom" via `me =` in caldav-accounts.conf, else a nickname), `list?, limit?` | `contacts: [{name, nickname?, phones? ("n (label)"), emails?, organization?, job_title?, birthday?, dates?, addresses?, relations? ("mother: …"), websites?, chat?, notes?, list}]`, `total` |
 | `contacts.createcontact` | `name, phone?, email?` (several with commas), `organization?, notes?, birthday?, list?` | `created, list, phones, emails` — **ask** |
 | `contacts.editcontact` | `contact, list?`, then `name, phone, email` (replace all), `add_phone, remove_phone, add_email, remove_email, organization, notes, birthday` | `changed, what, now` — **ask** |
 | `contacts.deletecontact` | `contact, list?` | `deleted, list` — **off** |
