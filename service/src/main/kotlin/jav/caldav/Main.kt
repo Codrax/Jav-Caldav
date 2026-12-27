@@ -62,7 +62,10 @@ fun main(args: Array<String>) {
 
     lateinit var engine: DcmEngine
     val caps = listOf(CalendarCapability(accounts), TasksCapability(accounts), ContactsCapability(accounts))
-    if (created || listOf("name", "listen", "proxy").any { it in opts }) DcmConfigFile.save(confFile, config, caps, ask = true)
+    // Rewritten when an action isn't in the file yet (owner: every action listed, commented with its default), keeping the values set.
+    val listed = confFile.takeIf { it.isFile }?.readText().orEmpty()
+    val missing = caps.any { c -> c.actions.keys.any { "${c.id}.$it=" !in listed } }
+    if (created || missing || listOf("name", "listen", "proxy").any { it in opts }) DcmConfigFile.save(confFile, config, caps, ask = true)
     if ("pairing" in opts) { print(config.proxyEntry()); return }
     val identity = TlsIdentity.loadOrCreate(File(dir, "caldav-tls.p12"), "jav-caldav ${config.uuid}")
     engine = DcmEngine(config, identity, "caldav", caps, saveConfig = { DcmConfigFile.save(confFile, it, caps, ask = true) })
